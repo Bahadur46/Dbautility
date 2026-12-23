@@ -7,7 +7,13 @@ const { defineModel } = require('./registry');
 // that are not about any one record:
 //   PURGE — old audit entries removed by the retention policy
 //   DROP  — an index removed straight from the database, without a Manual Index
-const ACTIONS = ['CREATE', 'VIEW', 'UPDATE', 'DELETE', 'PURGE', 'DROP'];
+// and three Index Health review decisions, which change nothing in the database:
+//   APPROVE — an unused/redundant index approved to be dropped
+//   IGNORE  — an unused/redundant index hidden from the report on purpose
+//   REVOKE  — one of those two decisions taken back
+// and one server setting:
+//   PROFILE — a database's profiler level or slowms threshold changed
+const ACTIONS = ['CREATE', 'VIEW', 'UPDATE', 'DELETE', 'PURGE', 'DROP', 'APPROVE', 'IGNORE', 'REVOKE', 'PROFILE'];
 const INDEX_ACTIONS = ['CREATE', 'VIEW', 'UPDATE', 'DELETE'];
 
 const auditLogSchema = new mongoose.Schema(

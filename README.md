@@ -450,6 +450,11 @@ To move to real authentication, replace `userContext.js` with your JWT/session m
 | `CORS_ORIGIN` | `http://localhost:5173` | Comma-separated allowed origins |
 | `TARGET_DB` | *(empty)* | Default database indexes are created on. Empty = the database in `MONGODB_URI`. |
 | `LOG_VIEW_ACTIONS` | `true` | Set to `false` to stop recording VIEW entries altogether. |
+| `AUTO_DROP_ENABLED` | `false` | `true` schedules the nightly bot that drops indexes approved on Index Health. While off, only a dry run is allowed. |
+| `AUTO_DROP_TIME` / `AUTO_DROP_TIMEZONE` | `01:00` / `Asia/Kolkata` | When the nightly run fires (HH:MM, 24-hour, in that IANA timezone). |
+| `AUTO_DROP_MAX_PER_RUN` | `50` | Most indexes dropped in one run; the rest are left for the next night. |
+| `AUTO_CREATE_ENABLED` | `false` | `true` lets the same nightly bot build indexes approved from a long query's suggestion (after the drops, at `AUTO_DROP_TIME`). |
+| `AUTO_CREATE_MAX_PER_RUN` | `10` | Most indexes built in one run; the rest are left for the next night. |
 | `ALLOW_INMEMORY_FALLBACK` | `true` | Start on a temporary in-memory database when MongoDB is unreachable (development only). |
 | `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX` | `900000` / `1000` | Rate limiting |
 | `DEFAULT_USER_ID` / `DEFAULT_USER_NAME` | `u-1001` / `System Administrator` | Fallback identity |

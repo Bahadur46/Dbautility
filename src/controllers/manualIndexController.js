@@ -99,10 +99,29 @@ function parseListQuery(query) {
  * so the register never claims an index that does not exist.
  */
 const createManualIndex = asyncHandler(async (req, res) => {
-  const payload = normalize(req.body);
+  const { index, applied } = await createAndApply({ body: req.body, user: req.user, req });
+  return sendSuccess(res, {
+    statusCode: 201,
+    message: applied
+      ? `Manual Index created and the real index now exists on "${index.databaseName || indexService.defaultDatabaseName()}.${index.collectionName}"`
+      : 'Manual Index definition created (not applied — status is not ACTIVE)',
+    data: index,
+  });
+});
+
+/**
+ * The create itself, shared by the route above and the nightly bot (which
+ * builds approved long-query suggestions): same validation, same register
+ * entry, same audit and dashboard record, whoever asks. Runs on the active
+ * cluster. `body` is the POST /api/manual-indexes payload.
+ */
+async function createAndApply({ body, user, req = null }) {
+  const errors = validateCreate(body || {});
+  if (errors.length) throw ApiError.badRequest('Validation failed', errors);
+  const payload = normalize(body);
   // The long query this index is being made to fix, when it is one. Checked
   // before anything is applied, so a bad id cannot leave a real index behind.
-  const longQueryId = await optimizationService.resolveLongQueryId(req.body.longQueryId);
+  const longQueryId = await optimizationService.resolveLongQueryId(body.longQueryId);
 
   const existing = await ManualIndex.findOne({ indexName: equalsInsensitive(payload.indexName) });
   if (existing) {
@@ -129,9 +148,9 @@ const createManualIndex = asyncHandler(async (req, res) => {
       appliedIndexName,
       appliedAt,
       lastSyncError: '',
-      createdBy: req.user.userName,
-      createdByUserId: req.user.userId,
-      updatedBy: req.user.userName,
+      createdBy: user.userName,
+      createdByUserId: user.userId,
+      updatedBy: user.userName,
     });
   } catch (err) {
     // Saving failed after the index was created — undo it so the database and
@@ -146,7 +165,7 @@ const createManualIndex = asyncHandler(async (req, res) => {
 
   const createEntry = await auditService.logCreate({
     index,
-    user: req.user,
+    user,
     req,
     // Only when an index was really created: a DRAFT ran no command, and
     // recording one would claim the database was touched when it was not.
@@ -162,7 +181,7 @@ const createManualIndex = asyncHandler(async (req, res) => {
   if (applied) {
     await optimizationService.recordIndexCreated({
       index,
-      user: req.user,
+      user,
       auditLog: createEntry,
       databaseName: index.databaseName || indexService.defaultDatabaseName(),
       notes: indexService.describeSpec(index),
@@ -170,14 +189,8 @@ const createManualIndex = asyncHandler(async (req, res) => {
     });
   }
 
-  return sendSuccess(res, {
-    statusCode: 201,
-    message: applied
-      ? `Manual Index created and the real index now exists on "${index.databaseName || indexService.defaultDatabaseName()}.${index.collectionName}"`
-      : 'Manual Index definition created (not applied — status is not ACTIVE)',
-    data: index,
-  });
-});
+  return { index, applied };
+}
 
 /**
  * ?startDate/?endDate -> a Mongo range condition, or null when neither is given.
@@ -794,6 +807,7 @@ const getSummary = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  createAndApply,
   createManualIndex,
   getManualIndexes,
   getManualIndexById,

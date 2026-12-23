@@ -1,9 +1,13 @@
 'use strict';
 
 const OptimizationActivity = require('../models/OptimizationActivity');
+const AuditLog = require('../models/AuditLog');
+const IndexDecision = require('../models/IndexDecision');
+const IndexCreateApproval = require('../models/IndexCreateApproval');
 const clusters = require('../config/clusters');
 const ApiError = require('../utils/ApiError');
 const indexLinkService = require('./indexLinkService');
+const opCounterService = require('./opCounterService');
 
 /**
  * Everything the DBA Optimization Dashboard reads.
@@ -331,6 +335,58 @@ async function performanceFor(filter) {
 }
 
 /**
+ * Index approvals made in a window, from the audit trail.
+ *
+ * The approval documents themselves are deleted once the nightly bot drops or
+ * builds the index, so they cannot answer "how many were approved this week".
+ * Every APPROVE is audited and the trail is append-only, so it can. A drop
+ * approval's entry carries `newValues.decision`; a create approval's does not.
+ * Re-approving the same index counts it once.
+ */
+async function approvedIn({ clusterKey, start, end }) {
+  const out = { all: 0, drops: 0, creates: 0 };
+  if (clusterKey === UNASSIGNED) return out; // an approval always names its cluster
+  const match = { action: 'APPROVE' };
+  if (clusterKey) match['newValues.cluster'] = String(clusterKey);
+  if (start || end) {
+    match.timestamp = {};
+    if (start) match.timestamp.$gte = start;
+    if (end) match.timestamp.$lte = end;
+  }
+  const rows = await AuditLog.aggregate([
+    { $match: match },
+    {
+      $group: {
+        _id: {
+          kind: { $cond: [{ $eq: ['$newValues.decision', 'APPROVED'] }, 'drops', 'creates'] },
+          cluster: '$newValues.cluster',
+          database: '$newValues.database',
+          collection: { $ifNull: ['$newValues.collection', '$newValues.collectionName'] },
+          indexName: '$indexName',
+        },
+      },
+    },
+    { $group: { _id: '$_id.kind', count: { $sum: 1 } } },
+  ]);
+  for (const r of rows) {
+    out[r._id] = r.count;
+    out.all += r.count;
+  }
+  return out;
+}
+
+/** What is approved right now and still waiting for the nightly bot. */
+async function approvalsWaiting({ clusterKey }) {
+  if (clusterKey === UNASSIGNED) return { all: 0, drops: 0, creates: 0 };
+  const scope = clusterKey ? { cluster: String(clusterKey) } : {};
+  const [drops, creates] = await Promise.all([
+    IndexDecision.countDocuments({ decision: 'APPROVED', ...scope }),
+    IndexCreateApproval.countDocuments(scope),
+  ]);
+  return { all: drops + creates, drops, creates };
+}
+
+/**
  * GET /dashboard/dba/summary — the KPI cards and the performance panel.
  *
  * `previous` is the same totals over the window the client resolved as the
@@ -340,7 +396,7 @@ async function performanceFor(filter) {
 async function getSummary({ clusterKey, start, end, previousStart, previousEnd }) {
   const filter = baseFilter({ clusterKey, start, end });
 
-  const [totals, previous, performance, byCluster, byClient] = await Promise.all([
+  const [totals, previous, performance, byCluster, byClient, approved, previousApproved, waiting] = await Promise.all([
     totalsFor(filter),
     previousStart && previousEnd
       ? totalsFor(baseFilter({ clusterKey, start: previousStart, end: previousEnd }))
@@ -356,9 +412,17 @@ async function getSummary({ clusterKey, start, end, previousStart, previousEnd }
     // cluster: an endpoint is made cheaper *for someone*, and that is the split
     // worth seeing under its card.
     splitByClient(filter),
+    // Index approvals: made in the window (and the window before, for the
+    // card's change), and how many are still waiting for the nightly bot.
+    approvedIn({ clusterKey, start, end }),
+    previousStart && previousEnd
+      ? approvedIn({ clusterKey, start: previousStart, end: previousEnd })
+      : Promise.resolve(null),
+    approvalsWaiting({ clusterKey }),
   ]);
 
-  return { totals, previous, performance, byCluster, byClient };
+  const approvals = { approved, previous: previousApproved, waiting };
+  return { totals, previous, performance, byCluster, byClient, approvals };
 }
 
 /**
@@ -766,7 +830,15 @@ async function getClusterCounts({ start, end }) {
 
   // Every defined cluster gets an entry — configured or not, with activity or
   // not — so a caller can render the full roster without its own copy of it.
-  const roster = clusters.listAll();
+  // Each chip carries its cluster's upgrade (red for 12 h), read here rather than
+  // from the executed figures because those follow the selected cluster and the
+  // chips do not. Samples are central, so this works whichever cluster is open.
+  const roster = await Promise.all(
+    clusters.listAll().map(async (c) => ({
+      ...c,
+      upgrade: c.configured ? await opCounterService.upgradeOf(c) : null,
+    }))
+  );
   const byCluster = new Map(
     roster.map((c) => [c.key, { key: c.key, label: c.label, totals: blankTotals() }])
   );

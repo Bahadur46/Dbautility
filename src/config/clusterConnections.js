@@ -34,6 +34,12 @@ const connections = new Map(); // cluster key -> mongoose.Connection
 // written through these: no model is compiled on them, they only carry the
 // driver client that reads databases and creates indexes.
 const dataConnections = new Map(); // cluster key -> mongoose.Connection
+// Why a cluster is not connected, for /api/health. Cleared once it connects.
+const lastErrors = new Map(); // cluster key -> { message, at }
+
+/** Strip anything credential-shaped before an error is shown publicly. */
+const cleanError = (message = '') =>
+  String(message).replace(/\/\/[^@\s/]+@/g, '//****@').slice(0, 300);
 
 /** Load the model files once, so every schema is registered before we compile. */
 let modelsLoaded = false;
@@ -44,6 +50,10 @@ function loadModelDefinitions() {
   require('../models/ManualIndex');
   require('../models/AuditLog');
   require('../models/LoginRecord');
+  require('../models/IndexDecision');
+  require('../models/IndexHealthScan');
+  require('../models/AutoDropRun');
+  require('../models/IndexCreateApproval');
 }
 
 /** Open (or reuse) the connection for a cluster and compile its models. */
@@ -67,9 +77,12 @@ async function connectCluster(key) {
     console.error(`[db:${cluster.key}] Connection error:`, err.message);
   });
 
-  await connection.asPromise();
-  connections.set(cluster.key, connection);
-  registerAll(connection);
+  try {
+    await connection.asPromise();
+  } catch (err) {
+    await connection.close().catch(() => {});
+    throw err;
+  }
 
   if (cluster.dataUri) {
     const data = mongoose.createConnection(cluster.dataUri, {
@@ -81,12 +94,25 @@ async function connectCluster(key) {
       // eslint-disable-next-line no-console
       console.error(`[db:${cluster.key}/data] Connection error:`, err.message);
     });
-    await data.asPromise();
+    try {
+      await data.asPromise();
+    } catch (err) {
+      // Half a cluster is no cluster: without its data server it cannot create
+      // indexes, so it is not registered at all and the retry tries both again.
+      await data.close().catch(() => {});
+      await connection.close().catch(() => {});
+      throw err;
+    }
     dataConnections.set(cluster.key, data);
     // Deliberately no registerAll(): the data server holds no model of ours.
     // eslint-disable-next-line no-console
     console.log(`[db:${cluster.key}/data] Indexes are created on ${data.host || 'the data server'}`);
   }
+  // Registered only once everything it needs is open, so getConnection() never
+  // reports a cluster as usable while half of it is missing.
+  connections.set(cluster.key, connection);
+  registerAll(connection);
+  lastErrors.delete(cluster.key);
   // eslint-disable-next-line no-console
   console.log(`[db:${cluster.key}] Connected to ${connection.name} (${cluster.label})`);
   return connection;
@@ -102,11 +128,57 @@ async function connectAllClusters() {
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error(`[db:${cluster.key}] Could not connect: ${err.message}`);
+      lastErrors.set(cluster.key, { message: cleanError(err.message), at: new Date().toISOString() });
       results.push({ ...cluster, connected: false, error: err.message });
     }
   }
   return results;
 }
+
+/**
+ * Keep trying the clusters that did not connect at boot.
+ *
+ * A cluster that is briefly unreachable when the server starts (DNS blip, Atlas
+ * failover, a slow network) would otherwise stay greyed out on the dashboard
+ * until the next restart. Only the server calls this — scripts connect once and
+ * exit, and a timer would keep them alive.
+ */
+const RETRY_INTERVAL_MS = 30000;
+let retryTimer = null;
+
+function retryFailedClusters() {
+  if (retryTimer) return;
+  const tick = async () => {
+    const missing = clusters.clusters.filter((c) => !connections.has(c.key));
+    if (!missing.length) {
+      clearInterval(retryTimer);
+      retryTimer = null;
+      return;
+    }
+    for (const cluster of missing) {
+      try {
+        await connectCluster(cluster.key);
+        // eslint-disable-next-line no-console
+        console.log(`[db:${cluster.key}] Reconnected — ${cluster.label} is available again`);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error(`[db:${cluster.key}] Still unreachable: ${err.message}`);
+        lastErrors.set(cluster.key, { message: cleanError(err.message), at: new Date().toISOString() });
+      }
+    }
+  };
+  retryTimer = setInterval(tick, RETRY_INTERVAL_MS);
+  retryTimer.unref();
+}
+
+/** Each configured cluster's connection state, for /api/health. */
+const connectionStatus = () =>
+  clusters.clusters.map(({ key, label }) => ({
+    key,
+    label,
+    connected: connections.has(key),
+    ...(connections.has(key) ? {} : { error: lastErrors.get(key)?.message || 'Not connected yet', since: lastErrors.get(key)?.at }),
+  }));
 
 /** The already-open connection for a cluster, or null. */
 const getConnection = (key) => connections.get(clusters.normalizeKey(key)) || null;
@@ -190,6 +262,10 @@ function activeDataConnection() {
 const activeTargetDb = () => storage.getStore()?.cluster?.targetDb || '';
 
 async function disconnectClusters() {
+  if (retryTimer) {
+    clearInterval(retryTimer);
+    retryTimer = null;
+  }
   for (const connection of [...connections.values(), ...dataConnections.values()]) {
     await connection.close().catch(() => {});
   }
@@ -200,6 +276,8 @@ async function disconnectClusters() {
 module.exports = {
   connectCluster,
   connectAllClusters,
+  retryFailedClusters,
+  connectionStatus,
   disconnectClusters,
   getConnection,
   runWithCluster,

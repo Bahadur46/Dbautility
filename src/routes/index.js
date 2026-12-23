@@ -9,6 +9,7 @@ const monitorRoutes = require('./monitorRoutes');
 const dashboardRoutes = require('./dashboardRoutes');
 const { getDbMode, getDbError } = require('../config/db');
 const clusters = require('../config/clusters');
+const { connectionStatus } = require('../config/clusterConnections');
 const { requireAuth, requireCluster } = require('../middleware/auth');
 const requireDatabase = require('../middleware/requireDatabase');
 
@@ -35,6 +36,9 @@ router.get('/health', (req, res) => {
     databaseError: getDbError() || undefined,
     // The clusters this deployment serves; empty when it runs single-database.
     clusters: clusters.listPublic(),
+    // Whether each one actually connected, and why not when it did not — so a
+    // cluster greyed out on the dashboard can be diagnosed from the browser.
+    clusterStatus: connectionStatus(),
     timestamp: new Date().toISOString(),
   });
 });

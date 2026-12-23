@@ -48,6 +48,29 @@ const DEFINITIONS = [
 
 const envKey = (key) => key.toUpperCase().replace(/[^A-Z0-9]/g, '_');
 
+/**
+ * CLUSTER_<KEY>_SLOW_HOURS="09:00-17:00": slow queries on that cluster count
+ * only when they ran inside these hours, in SLOW_HOURS_TIMEZONE (default
+ * Asia/Kolkata). Night batch jobs outside them are left out of every slow
+ * query figure and list. Unset or unparseable = all day.
+ */
+const SLOW_HOURS_TIMEZONE = (process.env.SLOW_HOURS_TIMEZONE || 'Asia/Kolkata').trim();
+
+function parseSlowHours(value) {
+  const m = /^\s*(\d{1,2})(?::(\d{2}))?\s*-\s*(\d{1,2})(?::(\d{2}))?\s*$/.exec(String(value || ''));
+  if (!m) return null;
+  const from = Number(m[1]) * 60 + Number(m[2] || 0);
+  const to = Number(m[3]) * 60 + Number(m[4] || 0);
+  if (from < 0 || to > 24 * 60 || from >= to) return null;
+  const clock = (mins) => {
+    const h = Math.floor(mins / 60);
+    const mm = mins % 60;
+    const h12 = h % 12 || 12;
+    return `${h12}${mm ? `:${String(mm).padStart(2, '0')}` : ''} ${h < 12 || h === 24 ? 'AM' : 'PM'}`;
+  };
+  return { from, to, timeZone: SLOW_HOURS_TIMEZONE, label: `${clock(from)} – ${clock(to)}` };
+}
+
 // The login connection string. Only used to keep its accounts database out of
 // a cluster's browsable list — never to connect a cluster.
 const currentUri = (process.env.MONGODB_URI || '').trim();
@@ -112,6 +135,8 @@ const clusters = DEFINITIONS.map((def) => {
     // reads the databases and creates the indexes it is asked for.
     dataUri: dataUri || '',
     targetDb: (process.env[`${prefix}_TARGET_DB`] || '').trim() || databaseOf(dataUri),
+    // Office hours for slow queries, or null for all day.
+    slowHours: parseSlowHours(process.env[`${prefix}_SLOW_HOURS`]),
   };
 }).filter((c) => c.uri);
 
@@ -178,7 +203,8 @@ const getCluster = (key) => byKey.get(normalizeKey(key)) || null;
 const isEnabled = () => clusters.length > 0;
 
 /** The list the login form renders — no connection strings. */
-const listPublic = () => clusters.map(({ key, label }) => ({ key, label }));
+const listPublic = () =>
+  clusters.map(({ key, label, slowHours }) => ({ key, label, slowHours: slowHours ? slowHours.label : null }));
 
 /**
  * Every defined cluster, configured or not — what the dashboard shows, so a

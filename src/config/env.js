@@ -59,9 +59,59 @@ const config = {
   // VIEW entries are by far the most numerous. Set LOG_VIEW_ACTIONS=false to
   // stop recording them — the other three actions keep their full trail.
   logViewActions: String(process.env.LOG_VIEW_ACTIONS || '').toLowerCase() !== 'false',
+  // The nightly bot that drops indexes approved on the Index Health page.
+  // OFF unless AUTO_DROP_ENABLED=true: it drops indexes on production with
+  // nobody watching, so it runs only once someone has decided it should.
+  autoDrop: {
+    enabled: String(process.env.AUTO_DROP_ENABLED || '').toLowerCase() === 'true',
+    // HH:MM, 24-hour. "1:00" is padded to "01:00": the clock it is compared
+    // with always is, and an unpadded value would simply never fire.
+    time: (process.env.AUTO_DROP_TIME || '01:00').trim().replace(/^(\d):/, '0$1:'),
+    timezone: (process.env.AUTO_DROP_TIMEZONE || 'Asia/Kolkata').trim(),
+    // The most it will drop in one night — a ceiling on a bad approval spree.
+    maxPerRun: parseInt(process.env.AUTO_DROP_MAX_PER_RUN, 10) || 50,
+  },
+  // The same nightly bot, building the indexes approved from a long query's
+  // suggestion. Its own switch, also OFF by default: building an index loads
+  // the server, which is a different decision from dropping one. Runs at
+  // AUTO_DROP_TIME, after the drops.
+  autoCreate: {
+    enabled: String(process.env.AUTO_CREATE_ENABLED || '').toLowerCase() === 'true',
+    // Index builds are heavy — a far lower ceiling than for drops.
+    maxPerRun: parseInt(process.env.AUTO_CREATE_MAX_PER_RUN, 10) || 10,
+  },
   defaultUser: {
     userId: process.env.DEFAULT_USER_ID || 'u-1001',
     userName: process.env.DEFAULT_USER_NAME || 'System Administrator',
+  },
+  // Auto-track: every few minutes the slow-query collector reads each cluster's
+  // server log and puts slow query shapes on the dashboard as PENDING long
+  // queries. ON by default — it only reads getLog, which the Monitor page
+  // already does, and writes nothing but the board. AUTO_TRACK_ENABLED=false
+  // stops it.
+  slowQueryCollector: {
+    enabled: String(process.env.AUTO_TRACK_ENABLED || '').toLowerCase() !== 'false',
+    intervalMinutes: Math.max(1, parseInt(process.env.AUTO_TRACK_INTERVAL_MINUTES, 10) || 5),
+    // Which clusters are collected, comma-separated keys. "all" for every one.
+    clusters: (process.env.AUTO_TRACK_CLUSTERS || 'colston,kamdhenu')
+      .split(',')
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean),
+    // How far back each run looks: the slow queries of the last day.
+    windowHours: Math.max(1, parseInt(process.env.AUTO_TRACK_WINDOW_HOURS, 10) || 24),
+    // One run at least this slow, in ms, is enough to be tracked. Below the
+    // server's slowms (100 ms by default) the log and profiler hold nothing, so
+    // only running operations can be seen under it unless slowms is lowered.
+    minMs: Math.max(1, parseInt(process.env.AUTO_TRACK_MIN_MS, 10) || 50),
+    // Or: a COLLSCAN that read at least this many documents in one run, however
+    // fast. A scan of 20,000 documents in 15 ms is still the work an index
+    // removes, and it gets slower as the collection grows. From $queryStats.
+    minDocs: Math.max(1, parseInt(process.env.AUTO_TRACK_MIN_DOCS, 10) || 1000),
+    // Only full collection scans — the ones an index fixes. =false tracks any
+    // plan over the threshold.
+    collscanOnly: String(process.env.AUTO_TRACK_COLLSCAN_ONLY || '').toLowerCase() !== 'false',
+    // New rows per cluster per run, slowest first — a ceiling on a noisy log.
+    maxPerRun: Math.max(1, parseInt(process.env.AUTO_TRACK_MAX_PER_RUN, 10) || 25),
   },
   auth: {
     // Signs session tokens. A random secret is fine in development — it only

@@ -109,6 +109,32 @@ function readCounters(status) {
       commandsLatency: num(status.opLatencies?.commands?.latency),
       commandsOps: num(status.opLatencies?.commands?.ops),
     },
+    /*
+     * How much of the server's work is being done without an index.
+     *
+     * `collectionScans.nonTailable` is the number that matters: a tailable
+     * cursor on a capped collection scans by design and is not a missing
+     * index, so counting it would put a permanent floor under the figure that
+     * no amount of index work could ever bring down.
+     *
+     * `scannedObjects` against `documents.returned` is the other half of the
+     * story, and often the louder one. A query can use an index and still
+     * examine fifty thousand documents to return three; the scan count would
+     * call that healthy, and the ratio will not.
+     *
+     * `collectionScans` arrives in MongoDB 4.4. On anything older the field is
+     * absent, and it stays null rather than being reported as no scans at all.
+     */
+    scans: {
+      collectionScans: num(status.metrics?.queryExecutor?.collectionScans?.nonTailable),
+      collectionScansTotal: num(status.metrics?.queryExecutor?.collectionScans?.total),
+      // Index keys and documents examined, server-wide.
+      keysScanned: num(status.metrics?.queryExecutor?.scanned),
+      documentsScanned: num(status.metrics?.queryExecutor?.scannedObjects),
+      documentsReturned: num(status.metrics?.document?.returned),
+      // Sorts MongoDB had to do in memory because no index supplied the order.
+      scanAndOrder: num(status.metrics?.operation?.scanAndOrder),
+    },
     // Linux-only, and absent on managed platforms. Milliseconds of CPU time,
     // which become a percentage once divided by wall time and core count.
     cpu: cpu
@@ -333,6 +359,60 @@ function buildRates(current, previous, elapsedMs) {
       writes: latencyOf('writesLatency', 'writesOps'),
       commands: latencyOf('commandsLatency', 'commandsOps'),
     },
+    scans: buildScanRates(current.scans, previous.scans, elapsedMs, ops),
+  };
+}
+
+/**
+ * Work being done without an index, per second and as a proportion.
+ *
+ * The rates are the same subtraction as everything else. The two ratios are
+ * the point of the section:
+ *
+ *   `percentOfReads` — collection scans against the read operations that could
+ *   have used an index (queries and getmores; an insert cannot scan). Shown
+ *   because "7 scans a second" means nothing until you know whether the server
+ *   is serving ten reads a second or ten thousand.
+ *
+ *   `documentsScannedPerReturned` — how many documents were examined for each
+ *   one handed back. 1 is perfect. It catches the case the scan count misses
+ *   entirely: an indexed query whose index is the wrong one, examining
+ *   thousands of documents to return a handful.
+ */
+function buildScanRates(current, previous, elapsedMs, opsPerSecond) {
+  if (!current) return null;
+
+  const rate = (key) => perSecond(current[key], previous?.[key] ?? null, elapsedMs);
+  const collectionScans = rate('collectionScans');
+  const documentsScanned = rate('documentsScanned');
+  const documentsReturned = rate('documentsReturned');
+
+  // Only the operations that could have used an index. Dividing by every
+  // opcounter would let a burst of inserts quietly flatter the ratio.
+  const reads = [opsPerSecond.query, opsPerSecond.getmore].reduce(
+    (sum, v) => (v === null ? sum : sum + v),
+    0
+  );
+
+  return {
+    collectionScansPerSecond: collectionScans,
+    collectionScansTotalPerSecond: rate('collectionScansTotal'),
+    keysScannedPerSecond: rate('keysScanned'),
+    documentsScannedPerSecond: documentsScanned,
+    scanAndOrderPerSecond: rate('scanAndOrder'),
+    // Capped at 100: a single scanning query can be counted as a scan and then
+    // serve many getmores, and a ratio over 100% reads as a bug in the page
+    // rather than as the busy server it actually describes.
+    percentOfReads:
+      collectionScans === null || !reads ? null : Math.min((collectionScans / reads) * 100, 100),
+    documentsScannedPerReturned:
+      documentsScanned === null || !documentsReturned ? null : documentsScanned / documentsReturned,
+    // MongoDB 4.4 introduced the counter. Older servers report nothing here,
+    // and that is said rather than shown as a clean zero.
+    unavailable:
+      current.collectionScans === null && current.collectionScansTotal === null
+        ? 'This server does not count collection scans — the counter arrived in MongoDB 4.4. The documents-examined ratio beside it still applies.'
+        : null,
   };
 }
 

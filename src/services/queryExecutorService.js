@@ -580,6 +580,20 @@ async function execute({ command, reason, user, req }) {
     await owner.save();
   }
 
+  // An Approve / Ignore on Index Health was about this index, which is now
+  // gone: left behind, an approval would sit in the auto-drop "Waiting to drop"
+  // list for an index nobody can drop again. The audit entry keeps the history.
+  const clusterKey = activeCluster()?.key;
+  if (clusterKey) {
+    const IndexDecision = require('../models/IndexDecision');
+    await IndexDecision.deleteOne({ cluster: clusterKey, database: databaseName, collectionName, indexName }).catch(
+      () => {}
+    );
+    await require('./indexHealthService').forgetIndexes(clusterKey, [
+      { database: databaseName, collection: collectionName, indexName },
+    ]);
+  }
+
   const auditEntry = await auditService.logIndexDrop({
     databaseName,
     collectionName,

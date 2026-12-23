@@ -7,6 +7,8 @@ const { startInMemoryMongo, stopInMemoryMongo } = require('./memoryDb');
 mongoose.set('strictQuery', true);
 
 const CONNECT_TIMEOUT_MS = 10000;
+// Tries at the configured database before the in-memory fallback (or failure).
+const CONNECT_ATTEMPTS = 3;
 
 // 'connecting' while the first attempt is still running, 'mongodb' once
 // connected to the configured database, 'in-memory' when the fallback is in
@@ -79,7 +81,7 @@ function printDiagnostics(uri, err) {
   console.error(` Tried : ${maskUri(uri)}`);
   console.error(` Reason: ${err.message}\n`);
 
-  if (uri.startsWith('028_db_user:HDTiC60Z7wBPxaey@clusterdhs.c0ai6pq.mongodb.net/')) {
+  if (uri.startsWith('mongodb+srv://')) {
     console.error(' This is a MongoDB Atlas cluster. Check, in order:');
     console.error('   1. Atlas > Network Access > Add IP Address.');
     console.error('      Add your current IP (or 0.0.0.0/0 for development).');
@@ -114,7 +116,21 @@ async function connectDB(uri = config.mongoUri) {
   console.log(`[db] Connecting to ${maskUri(uri)} …`);
 
   try {
-    const conn = await attempt(uri);
+    // A few tries before giving up: one network or DNS blip at boot must not
+    // drop a developer onto the sample database, where real logins all fail.
+    let conn;
+    for (let n = 1; ; n += 1) {
+      try {
+        conn = await attempt(uri);
+        break;
+      } catch (err) {
+        if (n >= CONNECT_ATTEMPTS) throw err;
+        // eslint-disable-next-line no-console
+        console.warn(`[db] Attempt ${n}/${CONNECT_ATTEMPTS} failed (${err.message}) — retrying in 3s…`);
+        await mongoose.disconnect().catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    }
     dbMode = 'mongodb';
     dbError = null;
     attachConnectionListeners();
@@ -135,7 +151,7 @@ async function connectDB(uri = config.mongoUri) {
       dbError = err.message;
       throw err;
     }
-
+//bahadur Choudhary
     // Mongoose may still be retrying the failed target in the background.
     await mongoose.connection.close().catch(() => {});
 
@@ -189,7 +205,7 @@ async function disconnectDB() {
   await stopInMemoryMongo();
   dbMode = 'disconnected';
 }
-
+///hhh
 const getDbMode = () => dbMode;
 
 /** Why the database is unavailable, or null when it is usable. */

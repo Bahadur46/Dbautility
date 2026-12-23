@@ -4,6 +4,10 @@ const dashboardService = require('../services/dashboardService');
 const slowQueryService = require('../services/slowQueryService');
 const indexHealthService = require('../services/indexHealthService');
 const optimizationService = require('../services/optimizationService');
+const insightsService = require('../services/insightsService');
+const opCounterService = require('../services/opCounterService');
+const autoDropService = require('../services/autoDropService');
+const slowQueryCollectorService = require('../services/slowQueryCollectorService');
 const OptimizationActivity = require('../models/OptimizationActivity');
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../utils/ApiError');
@@ -218,6 +222,7 @@ const getSlowQueries = asyncHandler(async (req, res) => {
     database: req.query.database,
     page: req.query.page,
     limit: req.query.limit,
+    source: req.query.source,
   });
   // Written directly: sendSuccess carries only data and meta, and the panel
   // needs the summary and the per-database sources beside them.
@@ -273,9 +278,205 @@ const getIndexHealth = asyncHandler(async (req, res) => {
   });
 });
 
+/** The write routes below are admin-only, as their frontend callers state. */
+function requireAdmin(req, what) {
+  if (!req.user?.isAdmin) throw new ApiError(403, `Only an administrator can ${what}`);
+}
+
+/**
+ * POST /api/dashboard/dba/profiler/level { cluster, database, level: 0|1, slowms, reason }
+ * Turns one database's profiler on or off. Admin only; audited.
+ */
+const setProfilerLevel = asyncHandler(async (req, res) => {
+  requireAdmin(req, 'change database profiling');
+  const { cluster, database, level, slowms, reason } = req.body || {};
+  const data = await slowQueryService.setProfilerLevel({
+    clusterKey: String(cluster || ''),
+    database,
+    level,
+    slowms,
+    reason,
+    user: req.user,
+    req,
+  });
+  return res.status(200).json({ success: true, message: 'Profiler level changed', data, ...data });
+});
+
+/** A body or query flag: true / 'true' / '1'. Anything else is false. */
+const isTrue = (v) => v === true || v === 'true' || v === '1' || v === 1;
+
+/**
+ * GET /api/dashboard/dba/collscan-stats?from&to&cluster&minMs&source=log|profiler
+ * The COLLSCAN share of the slow queries in scope. Read-only.
+ */
+const getCollscanStats = asyncHandler(async (req, res) => {
+  const { data, meta } = await slowQueryService.getCollscanStats({
+    ...scopeOf(req),
+    minMs: req.query.minMs,
+    source: req.query.source,
+  });
+  return res.status(200).json({
+    success: true,
+    message: 'Collection scan statistics fetched successfully',
+    data,
+    meta,
+  });
+});
+
+/**
+ * GET /api/dashboard/dba/slow-log?from&to&cluster&minMs&limit
+ * Every slow query shape in the server log, top ones by total time. Read-only.
+ */
+const getSlowLog = asyncHandler(async (req, res) => {
+  const { data, meta } = await slowQueryService.getSlowLog({
+    ...scopeOf(req),
+    minMs: req.query.minMs,
+    limit: req.query.limit,
+  });
+  return res.status(200).json({ success: true, message: 'Slow query log fetched successfully', data, meta });
+});
+
+/**
+ * GET /api/dashboard/dba/executed?cluster&hours
+ * Every operation that hit each cluster in the last N hours (default 12),
+ * from sampled serverStatus counters. Read-only.
+ */
+const getExecuted = asyncHandler(async (req, res) => {
+  const { data, meta } = await opCounterService.getExecuted({
+    clusterKey: scopeOf(req).clusterKey,
+    hours: req.query.hours,
+  });
+  return res.status(200).json({ success: true, message: 'Executed operations fetched successfully', data, meta });
+});
+
+/**
+ * GET /api/dashboard/dba/trends?cluster&hours
+ * One cluster's operations, latency, connections and cache over the last N
+ * hours (default 24), from the same sampled serverStatus readings. Read-only.
+ */
+const getTrends = asyncHandler(async (req, res) => {
+  const { data, meta } = await opCounterService.getTrends({
+    clusterKey: scopeOf(req).clusterKey,
+    hours: req.query.hours,
+  });
+  return res.status(200).json({ success: true, message: 'Trends fetched successfully', data, meta });
+});
+
+/**
+ * GET /api/dashboard/dba/insights?from&to&cluster&minMs&minDays
+ * The slow / COLLSCAN / unused-index / recommendation row. Read-only, cached.
+ */
+const getInsights = asyncHandler(async (req, res) => {
+  const { data, meta } = await insightsService.getInsights({
+    ...scopeOf(req),
+    minMs: req.query.minMs,
+    minDays: req.query.minDays,
+  });
+  return res.status(200).json({ success: true, message: 'Insights fetched successfully', data, meta });
+});
+
+/**
+ * GET /api/dashboard/dba/pending-approvals?cluster
+ * Index drops and builds approved for the nightly bot, not yet run. Read-only.
+ */
+const getPendingApprovals = asyncHandler(async (req, res) => {
+  const data = await autoDropService.pending({ cluster: req.query.cluster || '' });
+  return sendSuccess(res, { message: `${data.total} approval${data.total === 1 ? '' : 's'} pending`, data });
+});
+
+/**
+ * POST /api/dashboard/dba/index-health/decisions
+ * { cluster, database, collection, indexName, decision, reason, kind?, minDays? }
+ * Records an Approve or Ignore and an audit entry. Drops nothing. Admin only.
+ */
+const setIndexDecision = asyncHandler(async (req, res) => {
+  requireAdmin(req, 'approve or ignore an index');
+  const { cluster, database, collection, indexName, decision, reason, kind, minDays } = req.body || {};
+  if (!cluster || !database || !collection || !indexName) {
+    throw ApiError.badRequest('cluster, database, collection and indexName are required');
+  }
+  const data = await indexHealthService.setDecision({
+    clusterKey: String(cluster),
+    database: String(database),
+    collection: String(collection),
+    indexName: String(indexName),
+    kind,
+    decision,
+    reason,
+    minDays,
+    user: req.user,
+    req,
+  });
+  insightsService._cache.clear();
+  return sendSuccess(res, {
+    message: `Index "${indexName}" ${decision === 'APPROVED' ? 'approved for drop' : 'ignored'}`,
+    data,
+  });
+});
+
+/** DELETE /api/dashboard/dba/index-health/decisions/:id — take a decision back. Admin only. */
+const clearIndexDecision = asyncHandler(async (req, res) => {
+  requireAdmin(req, 'revoke an index decision');
+  const data = await indexHealthService.clearDecision({ id: req.params.id, user: req.user, req });
+  insightsService._cache.clear();
+  return sendSuccess(res, { message: 'Decision revoked', data });
+});
+
+/** GET /api/dashboard/dba/index-health/auto-drop?cluster — the nightly bot's status. */
+const getAutoDrop = asyncHandler(async (req, res) => {
+  const data = await autoDropService.status({ cluster: req.query.cluster || '' });
+  return sendSuccess(res, { message: 'Auto-drop status fetched successfully', data });
+});
+
+/**
+ * POST /api/dashboard/dba/index-health/auto-drop/run { dryRun }
+ * A dry run unless dryRun is explicitly false. A real run is admin only.
+ */
+const runAutoDrop = asyncHandler(async (req, res) => {
+  const dryRun = !(req.body && (req.body.dryRun === false || req.body.dryRun === 'false'));
+  if (!dryRun) requireAdmin(req, 'run the auto-drop bot for real');
+  const data = await autoDropService.runNow({ dryRun, user: req.user });
+  insightsService._cache.clear();
+  return sendSuccess(res, { message: dryRun ? 'Auto-drop dry run finished' : 'Auto-drop run finished', data });
+});
+
+/** GET /api/dashboard/dba/long-queries/auto-track — the slow-query collector's status. */
+const getAutoTrack = asyncHandler(async (req, res) => {
+  return sendSuccess(res, { message: 'Auto-track status fetched successfully', data: slowQueryCollectorService.status() });
+});
+
+/**
+ * POST /api/dashboard/dba/long-queries/auto-track/run { cluster?, dryRun? }
+ * A dry run answers with what it would add; a real run answers with the
+ * status after it. Admin only.
+ */
+const runAutoTrack = asyncHandler(async (req, res) => {
+  requireAdmin(req, 'run the slow-query collector');
+  const clusterKey = req.body?.cluster ? String(req.body.cluster) : '';
+  if (isTrue(req.body?.dryRun)) {
+    const data = await slowQueryCollectorService.preview({ clusterKey });
+    return sendSuccess(res, { message: 'Auto-track dry run finished', data });
+  }
+  await slowQueryCollectorService.runNow({ trigger: 'manual', clusterKey });
+  return sendSuccess(res, { message: 'Auto-track run finished', data: slowQueryCollectorService.status() });
+});
+
 module.exports = {
+  getCollscanStats,
+  getSlowLog,
+  getExecuted,
+  getTrends,
+  getInsights,
+  getPendingApprovals,
+  setIndexDecision,
+  clearIndexDecision,
+  getAutoDrop,
+  runAutoDrop,
+  getAutoTrack,
+  runAutoTrack,
   getIndexHealth,
   getProfilerStatus,
+  setProfilerLevel,
   getSlowQueries,
   getSummary,
   getActivities,

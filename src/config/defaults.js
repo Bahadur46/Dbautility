@@ -32,6 +32,7 @@ function applyDefaults(defaults, env = process.env) {
   }
   return env;
 }
+//nnn
 
 const DEFAULTS = {
   "NODE_ENV": "production",
@@ -47,10 +48,14 @@ const DEFAULTS = {
   "CLUSTER_DOTIN_DB": "dba_dotin",
   "CLUSTER_COLSTON_DB": "dba_colston",
   "CLUSTER_KAMDHENU_DB": "dba_kamdhenu",
-  "CLUSTER_KAMDHENU_DATA_URI": "mongodb+srv://adminuser_db_user:NIM3lV6tj7X7ym8Jdet@ClusterKamdhenuNew.x3jsp4.mongodb.net/ERP_40019",
-  "CLUSTER_COLSTON_DATA_URI": "mongodb+srv://colstonbathindia:Poptnfn2175det@colstoncluster.3ggrl.mongodb.net",
-  "CLUSTER_DOTIN_DATA_URI": "mongodb+srv://DotinTestUser:pC1J1J8DKdzHPuJa@dotinclusternew.3sxaxn.mongodb.net/",
-   "CLUSTER_ANANDA_DATA_URI":"mongodb+srv://dbautilityUser:sJAKVQk6y0dcsQhc@anandaclusternew.guwwcm.mongodb.net/"
+  "CLUSTER_KAMDHENU_DATA_URI": "mongodb+srv://DialerpKamdhenuUserTest:UPLvKSmmijG2ofcX@dialerpkamdhenucluster.udrsht.mongodb.net/",
+  "CLUSTER_COLSTON_DATA_URI": "mongodb+srv://dbacolston:uvu9cSU7m3dTn5C8@colstoncluster.3ggrl.mongodb.net/",
+  "CLUSTER_DOTIN_DATA_URI": "mongodb+srv://DotInClusterNewUserTest:jeYCqUJpz34yNxpB@dotinclusternew.tigwqn.mongodb.net/",
+   "CLUSTER_ANANDA_DATA_URI":"mongodb+srv://dbautilityUser:sJAKVQk6y0dcsQhc@anandaclusternew.guwwcm.mongodb.net/",
+  // Slow queries on these clusters count only inside office hours (see config/clusters.js).
+  "CLUSTER_COLSTON_SLOW_HOURS": "09:00-17:00",
+  "CLUSTER_KAMDHENU_SLOW_HOURS": "09:00-17:00",
+  "SLOW_HOURS_TIMEZONE": "Asia/Kolkata"
 };
 
 applyDefaults(DEFAULTS);

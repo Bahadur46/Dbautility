@@ -4,7 +4,11 @@ const app = require('./app');
 const { config, assertEnv } = require('./config/env');
 const { connectDB, disconnectDB } = require('./config/db');
 const clusters = require('./config/clusters');
-const { connectAllClusters, disconnectClusters } = require('./config/clusterConnections');
+const {
+  connectAllClusters,
+  retryFailedClusters,
+  disconnectClusters,
+} = require('./config/clusterConnections');
 
 // Binds the port, tolerating a previous instance that is still letting go of it
 // (nodemon restarts, a terminal closed without Ctrl+C). Retries a few times
@@ -65,6 +69,19 @@ async function start() {
   // rather than gating it, and initDatabase never rejects.
   initDatabase();
 
+  // The nightly drop of approved indexes. Its ticker only reads the clock until
+  // the run time, so starting it before the database is up costs nothing.
+  require('./services/autoDropService').start();
+
+  // Auto-track: slow COLLSCAN queries on every cluster, added to the board as
+  // PENDING long queries every few minutes. Its first pass waits a minute for
+  // the cluster connections.
+  require('./services/slowQueryCollectorService').start();
+
+  // serverStatus counters of every cluster, every few minutes, so the
+  // dashboard can count every query of the last 12 hours.
+  require('./services/opCounterService').start();
+
   const shutdown = async (signal) => {
     // eslint-disable-next-line no-console
     console.log(`\n[server] ${signal} received, shutting down gracefully…`);
@@ -110,6 +127,11 @@ async function initDatabase() {
       if (!live.length) {
         // eslint-disable-next-line no-console
         console.error('[db] No cluster could be reached — check the CLUSTER_* values');
+      }
+      if (live.length < results.length) {
+        // eslint-disable-next-line no-console
+        console.log('[db] Retrying the unreachable clusters every 30s');
+        retryFailedClusters();
       }
     }
   } catch (err) {

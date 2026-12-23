@@ -451,7 +451,43 @@ function analyze(op) {
   };
 }
 
+// Driver and session plumbing a command carries that is not part of the query.
+const SESSION_FIELDS = new Set([
+  'lsid', '$clusterTime', 'txnNumber', 'autocommit', 'startTransaction', 'signature',
+  '$audit', '$client', '$configTime', '$topologyTime', 'mayBypassWriteBlocking',
+  '$readPreference', 'readConcern', 'writeConcern', 'apiVersion', 'apiStrict', 'apiDeprecationErrors',
+]);
+
+/**
+ * The whole command, for showing and re-running the query: the pipeline or
+ * filter, sort, projection, limit — everything but session plumbing. A
+ * getMore is just a cursor id, so the command that opened the cursor is kept
+ * instead. Null when there is no command document to keep.
+ */
+function fullCommand(input) {
+  const op =
+    input && typeof input === 'object' && !input.ns && input.attr && typeof input.attr === 'object'
+      ? input.attr
+      : input;
+  if (!op || typeof op !== 'object') return null;
+  let command = op.command || op.originatingCommand || null;
+  if (command && command.getMore !== undefined) {
+    command = op.originatingCommand || (op.cursor && op.cursor.originatingCommand) || command;
+  }
+  if (!command || typeof command !== 'object') return null;
+  const out = {};
+  for (const [key, value] of Object.entries(command)) {
+    if (!SESSION_FIELDS.has(key)) out[key] = value;
+  }
+  if (!out.$db) {
+    const database = splitNamespace(String(op.ns || '')).databaseName;
+    if (database) out.$db = database;
+  }
+  return out;
+}
+
 module.exports = {
+  fullCommand,
   parseOp,
   analyze,
   describe,

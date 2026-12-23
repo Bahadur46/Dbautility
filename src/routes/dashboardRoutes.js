@@ -22,10 +22,33 @@ router.get('/cluster-counts', controller.getClusterCounts);
 router.get('/filters/options', controller.getFilterOptions);
 // Read-only: grouped system.profile entries across the clusters in scope.
 router.get('/slow-queries', controller.getSlowQueries);
-// Read-only: each database's profiler level. Changing it is not done from here.
+// Read-only: the COLLSCAN share of those slow queries, for the dashboard card.
+router.get('/collscan-stats', controller.getCollscanStats);
+// Read-only: the dashboard's slow / COLLSCAN / unused-index / recommendation row.
+// Cheap by design — the server log plus cached index-health scans, cached 60 s.
+router.get('/insights', controller.getInsights);
+// Read-only: every slow query shape in the server log, top ones by total time.
+router.get('/slow-log', controller.getSlowLog);
+// Read-only: every operation in the last N hours (default 12), from serverStatus
+// counters sampled every few minutes by services/opCounterService.
+router.get('/executed', controller.getExecuted);
+// Read-only: the same readings as a time series for the dashboard's trend charts.
+router.get('/trends', controller.getTrends);
+// Read-only: indexes approved for the nightly bot (drop or create), still waiting.
+router.get('/pending-approvals', controller.getPendingApprovals);
+// Each database's profiler level, and (admin, audited) turning it on or off.
 router.get('/profiler/status', controller.getProfilerStatus);
+router.post('/profiler/level', controller.setProfilerLevel);
 // Read-only: unused and redundant indexes and heavy collections on one cluster.
 router.get('/index-health', controller.getIndexHealth);
+// Approve (for a later drop) or Ignore one flagged index, and take that back.
+// Records a decision and an audit entry; drops nothing.
+router.post('/index-health/decisions', controller.setIndexDecision);
+router.delete('/index-health/decisions/:id', controller.clearIndexDecision);
+// The nightly bot that drops approved indexes: its status, and a manual run —
+// a dry run unless { dryRun: false } is sent.
+router.get('/index-health/auto-drop', controller.getAutoDrop);
+router.post('/index-health/auto-drop/run', controller.runAutoDrop);
 
 // The table, the drill-down a KPI card opens (?activityType=), and the write
 // that records the optimisations the server cannot observe for itself — query
@@ -36,8 +59,19 @@ router.route('/activities').get(controller.getActivities).post(controller.create
 // `analyze` writes nothing, so it can be run against anything without leaving
 // a trail of half-finished work. Declared before /:id so neither swallows it.
 router.get('/long-queries/stats', longQuery.longQueryStats);
+// Auto-track: the collector that puts slow COLLSCAN queries on the board by
+// itself every few minutes. Its status, and a run on demand (admin).
+router.get('/long-queries/auto-track', controller.getAutoTrack);
+router.post('/long-queries/auto-track/run', controller.runAutoTrack);
 router.post('/long-queries/analyze', longQuery.analyzeLongQuery);
+// A suggested index approved for the nightly bot to build, and taking it back.
+// Before /long-queries/:id routes so "index-approvals" is never read as an id.
+router.post('/long-queries/index-approvals', longQuery.approveIndexCreate);
+router.delete('/long-queries/index-approvals/:id', longQuery.revokeIndexCreate);
 router.post('/long-queries/:id/resolve', longQuery.resolveLongQuery);
+// "Create" on a long query's View: its suggested index, built now, on the
+// query's own cluster, and linked to it.
+router.post('/long-queries/:id/create-index', longQuery.createIndexForLongQuery);
 router.post('/long-queries', longQuery.recordLongQuery);
 
 // API optimisations: the same board, measured from outside the database. There

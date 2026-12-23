@@ -4,10 +4,13 @@ const longQueryService = require('../services/longQueryService');
 const optimizationService = require('../services/optimizationService');
 const dashboardService = require('../services/dashboardService');
 const OptimizationActivity = require('../models/OptimizationActivity');
-const { activeCluster } = require('../config/clusterConnections');
+const { activeCluster, runWithCluster } = require('../config/clusterConnections');
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../utils/ApiError');
 const { sendSuccess } = require('../utils/apiResponse');
+const IndexCreateApproval = require('../models/IndexCreateApproval');
+const auditService = require('../services/auditService');
+const clusters = require('../config/clusters');
 
 /**
  * Long queries: diagnose one, record it, and close it once it is fixed.
@@ -108,6 +111,8 @@ const recordLongQuery = asyncHandler(async (req, res) => {
       plan: analysis.plan,
       recommendedIndex: analysis.recommendedIndex,
       findings: analysis.findings,
+      // The whole query as it ran, for the View popup and to re-run it.
+      command: longQueryService.fullCommand(op),
     },
     before: analysis.before,
     status,
@@ -407,6 +412,40 @@ const longQueryStats = asyncHandler(async (req, res) => {
     { $match: { activityType: 'INDEX_CREATED', longQueryId: { $in: tasks.map((t) => t._id) } } },
     { $group: { _id: '$longQueryId', indexes: { $sum: 1 } } },
   ]);
+  // The same counts per cluster, for the card's cluster-wise split. Every
+  // configured cluster in scope is listed, a quiet one with zeros, so the split
+  // always reads as "all clusters" rather than "the ones that had work".
+  const clusterRows = await OptimizationActivity.aggregate([
+    { $match: match },
+    {
+      $group: {
+        _id: { cluster: '$cluster', status: '$status' },
+        label: { $last: '$clusterLabel' },
+        count: { $sum: 1 },
+        auto: { $sum: { $cond: [{ $eq: ['$subjectDetail.source', 'auto'] }, 1, 0] } },
+      },
+    },
+  ]);
+  const clusterKey = dashboardService.parseClusterKey(req.query.cluster);
+  const perCluster = new Map(
+    clusters.listAll()
+      .filter((c) => !clusterKey || c.key === clusterKey)
+      .map((c) => [c.key, { key: c.key, label: c.label, total: 0, pending: 0, ignored: 0, done: 0, auto: 0 }])
+  );
+  for (const r of clusterRows) {
+    const key = r._id.cluster || '';
+    if (!perCluster.has(key)) {
+      perCluster.set(key, { key, label: r.label || key || 'Unassigned', total: 0, pending: 0, ignored: 0, done: 0, auto: 0 });
+    }
+    const c = perCluster.get(key);
+    c.total += r.count;
+    c.auto += r.auto;
+    if (PENDING_STATUSES.includes(r._id.status)) c.pending += r.count;
+    else if (DONE_STATUSES.includes(r._id.status)) c.done += r.count;
+    else if (r._id.status === 'IGNORED') c.ignored += r.count;
+  }
+  const byCluster = [...perCluster.values()];
+
   const bucket = () => ({ queries: 0, indexes: 0 });
   const withIndex = { done: bucket(), open: bucket(), ignored: bucket(), maxIndexesPerQuery: 0 };
   for (const row of perQuery) {
@@ -438,6 +477,9 @@ const longQueryStats = asyncHandler(async (req, res) => {
     inProgress: by.IN_PROGRESS || 0,
     toBeTested: by.TO_BE_TESTED || 0,
     done: by.APPLIED || 0,
+    // [{ key, label, total, pending, ignored, done, auto }] — pending/done use
+    // the same status groups as the card; auto = added by the collector.
+    byCluster,
   };
   return sendSuccess(res, {
     message: type === 'API_OPTIMIZATION' ? 'API optimisation counts' : 'Long query counts',
@@ -587,7 +629,202 @@ const indexCandidates = asyncHandler(async (req, res) => {
   return sendSuccess(res, { message: `${data.length} candidate indexes`, data });
 });
 
+/* ---------- approving a suggested index for the nightly bot ---------- */
+
+function requireAdmin(req) {
+  if (!req.user?.isAdmin) throw new ApiError(403, 'Only an administrator can approve an index for the nightly bot');
+}
+
+/** A createIndex key spec the bot may build: plain ascending/descending fields only. */
+function checkKeys(keys) {
+  if (!keys || typeof keys !== 'object' || Array.isArray(keys) || !Object.keys(keys).length) {
+    throw ApiError.badRequest('keys must be an object such as { "SubscriberID": 1, "billDate": -1 }');
+  }
+  const out = {};
+  for (const [field, dir] of Object.entries(keys)) {
+    const f = String(field).trim();
+    if (!f || f.startsWith('$')) throw ApiError.badRequest(`"${field}" is not a field name`);
+    const d = Number(dir);
+    if (d !== 1 && d !== -1) throw ApiError.badRequest(`"${f}" must be 1 or -1 — the bot builds plain indexes only`);
+    out[f] = d;
+  }
+  return out;
+}
+
+/** The same name the "Create index" button gives a suggestion. */
+function indexNameFor(name, keys) {
+  let n = String(name || Object.entries(keys).map(([f, d]) => `${f}_${d}`).join('_'))
+    .replace(/[^A-Za-z0-9_.-]/g, '_')
+    .slice(0, 120);
+  if (n.length < 3) n = `${n}_idx`;
+  return n;
+}
+
+/**
+ * POST /api/dashboard/dba/long-queries/index-approvals            (admin only)
+ *
+ * "Build this suggested index tonight." Body, one of:
+ *   { longQueryId }   a recorded long query — its saved suggestion is used
+ *   { op }            an operation document, analysed as /analyze does
+ *   { database, collection, keys }
+ * plus, with any of them: { keys?, indexName?, reason? } to override.
+ * Nothing is built here: the nightly bot re-checks and builds it.
+ */
+const approveIndexCreate = asyncHandler(async (req, res) => {
+  requireAdmin(req);
+  const b = req.body || {};
+  let database = b.database;
+  let collection = b.collection;
+  let rec = null;
+  let clusterKey = activeCluster()?.key || '';
+  let longQueryId = null;
+  let source = '';
+
+  if (b.longQueryId) {
+    if (!/^[a-f0-9]{24}$/i.test(String(b.longQueryId))) throw ApiError.badRequest('longQueryId is not a valid id');
+    const activity = await OptimizationActivity.findById(b.longQueryId).lean();
+    if (!activity || activity.activityType !== 'LONG_QUERY') throw ApiError.notFound('No such long query');
+    rec = activity.subjectDetail?.recommendedIndex || null;
+    database = activity.databaseName;
+    collection = activity.collectionName;
+    clusterKey = activity.cluster || clusterKey;
+    longQueryId = activity._id;
+    source = `long query on ${database}.${collection}`;
+  } else if (b.op) {
+    const analysis = longQueryService.analyze(b.op);
+    rec = analysis.recommendedIndex;
+    database = analysis.databaseName;
+    collection = analysis.collectionName;
+    source = `long query on ${analysis.namespace}`;
+  }
+
+  const keys = checkKeys(b.keys || rec?.keys);
+  database = String(database || '').trim();
+  collection = String(collection || '').trim();
+  if (!database || !collection) throw ApiError.badRequest('The database and collection of the index are required');
+  const cluster = clusters.getCluster(clusterKey);
+  if (!cluster) throw ApiError.badRequest(`Cluster "${clusterKey}" is not configured`);
+  const indexName = indexNameFor(b.indexName || rec?.name, keys);
+
+  const filter = { cluster: cluster.key, database, collectionName: collection, indexName };
+  const previous = await IndexCreateApproval.findOne(filter).lean();
+  const doc = await IndexCreateApproval.findOneAndUpdate(
+    filter,
+    {
+      $set: {
+        clusterLabel: cluster.label,
+        keys,
+        longQueryId,
+        source,
+        reason: String(b.reason || '').trim().slice(0, 500),
+        approvedBy: { userId: String(req.user.userId), userName: req.user.userName },
+        approvedAt: new Date(),
+      },
+    },
+    { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  await auditService.record({
+    action: 'APPROVE',
+    index: { _id: null, indexName },
+    user: req.user,
+    previousValues: previous,
+    newValues: { cluster: cluster.key, database, collectionName: collection, indexName, keys },
+    details: `Index "${indexName}" ${JSON.stringify(keys)} on ${cluster.label} ${database}.${collection} was approved for the nightly bot to create`,
+    req,
+  });
+  // The dashboard's pending-approvals figure — let it move now.
+  require('../services/insightsService')._cache.clear();
+
+  return sendSuccess(res, {
+    statusCode: previous ? 200 : 201,
+    message: `"${indexName}" will be built by the nightly bot`,
+    data: require('../services/autoDropService').createRow(doc),
+  });
+});
+
+/** DELETE /api/dashboard/dba/long-queries/index-approvals/:id   (admin only) — take it back. */
+const revokeIndexCreate = asyncHandler(async (req, res) => {
+  requireAdmin(req);
+  if (!/^[a-f0-9]{24}$/i.test(String(req.params.id || ''))) throw ApiError.badRequest('A valid approval id is required');
+  const previous = await IndexCreateApproval.findByIdAndDelete(req.params.id).lean();
+  if (!previous) throw new ApiError(404, 'No such approval — it may already have been built or revoked');
+  await auditService.record({
+    action: 'REVOKE',
+    index: { _id: null, indexName: previous.indexName },
+    user: req.user,
+    previousValues: previous,
+    newValues: null,
+    details: `Approval to create index "${previous.indexName}" on ${previous.clusterLabel || previous.cluster} ${previous.database}.${previous.collectionName} was revoked`,
+    req,
+  });
+  require('../services/insightsService')._cache.clear();
+  return sendSuccess(res, { message: `Approval for "${previous.indexName}" revoked`, data: { _id: previous._id } });
+});
+
+/**
+ * POST /api/dashboard/dba/long-queries/:id/create-index   { keys?, indexName? }
+ *
+ * "Create" on a long query's View: build its suggested index now, on the
+ * cluster the query was recorded on — not the one the session happens to be
+ * in, which on the all-clusters board may be another server entirely. Goes
+ * through the same create as the Manual Index form (register entry, audit,
+ * dashboard record), linked to this query so the card counts it as its fix.
+ * Another cluster than the session's is for an administrator only.
+ */
+const createIndexForLongQuery = asyncHandler(async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!/^[a-f0-9]{24}$/i.test(id)) throw ApiError.badRequest('Not a valid id');
+  const activity = await OptimizationActivity.findById(id).lean();
+  if (!activity || activity.activityType !== 'LONG_QUERY') throw ApiError.notFound('No such long query');
+
+  const rec = activity.subjectDetail?.recommendedIndex || null;
+  const keys = checkKeys((req.body && req.body.keys) || rec?.keys);
+  if (!activity.databaseName || !activity.collectionName) {
+    throw ApiError.badRequest('This long query does not name its database and collection');
+  }
+  const cluster = clusters.getCluster(activity.cluster);
+  if (!cluster) throw ApiError.badRequest(`Cluster "${activity.cluster || '(none)'}" is not configured`);
+  const sessionCluster = activeCluster()?.key || '';
+  if (cluster.key !== sessionCluster && !req.user?.isAdmin) {
+    throw ApiError.forbidden(
+      `This query is on ${cluster.label}. Switch to ${cluster.label} to create the index, or ask an administrator.`
+    );
+  }
+
+  const keyList = Object.entries(keys).map(([field, direction]) => ({ field, direction: String(direction) }));
+  const body = {
+    indexName: indexNameFor((req.body && req.body.indexName) || rec?.name, keys),
+    description: `Suggested by long-query analysis of ${activity.databaseName}.${activity.collectionName}`.slice(0, 500),
+    databaseName: activity.databaseName,
+    collectionName: activity.collectionName,
+    keys: keyList,
+    indexType: keyList.length > 1 ? 'COMPOUND' : 'SINGLE',
+    status: 'ACTIVE',
+    options: { unique: false, sparse: false },
+    longQueryId: String(activity._id),
+  };
+
+  const { createAndApply } = require('./manualIndexController');
+  const { index, applied } = await runWithCluster(cluster.key, async () => {
+    // A cluster that is not connected would silently run on another server.
+    if (activeCluster()?.key !== cluster.key) throw new ApiError(503, `${cluster.label} is not connected`);
+    return createAndApply({ body, user: req.user, req });
+  });
+
+  return sendSuccess(res, {
+    statusCode: 201,
+    message: applied
+      ? `Index "${index.indexName}" created on ${cluster.label} ${activity.databaseName}.${activity.collectionName}`
+      : `Index "${index.indexName}" registered on ${cluster.label} (not applied)`,
+    data: { index, cluster: { key: cluster.key, label: cluster.label }, longQueryId: String(activity._id) },
+  });
+});
+
 module.exports = {
+  createIndexForLongQuery,
+  approveIndexCreate,
+  revokeIndexCreate,
   linkIndexes,
   indexCandidates,
   deleteOptimization,
